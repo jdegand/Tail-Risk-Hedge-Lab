@@ -632,28 +632,23 @@ class Backtester:
     ) -> Dict:
         """
         Build optimal multi-asset hedge portfolio.
-        
         Args:
             target_cvar_reduction: Target CVaR reduction
             target_mdd_reduction: Target MDD reduction
             method: 'greedy', 'cvar', or 'sharpe'
-            
         Returns:
             Dictionary with portfolio composition and performance
         """
         print(f"\nBuilding optimal portfolio (method={method})...")
-        
         base_asset = self.config['assets']['base']
         base_returns = self.returns[base_asset]
-        
+
         # Get available hedge assets
         hedge_tickers = [
-            ticker 
-            for ticker in self.hedge_weights.keys()
-            if ticker in self.returns.columns
+            ticker for ticker in self.hedge_weights.keys() if ticker in self.returns.columns
         ]
         hedge_returns = self.returns[hedge_tickers]
-        
+
         # Get max weights - use multi-asset limits for custom assets
         max_weights = {}
         custom_multi_max = self.config.get('data', {}).get('custom_assets_max_weight_multi', 0.30)
@@ -664,37 +659,44 @@ class Backtester:
                 max_weights[ticker] = custom_multi_max
             else:
                 max_weights[ticker] = self.hedge_weights[ticker]
-        
-        # Extract efficiency scores from individual hedge analysis
+
+        # Extract efficiency and bleed scores from individual hedge analysis
         hedge_efficiency = {}
+        hedge_bleeds = {} # Added to store asset-specific bleed rates
+        
         if hasattr(self, 'individual_hedges') and self.individual_hedges:
             for ticker in hedge_tickers:
                 if ticker in self.individual_hedges:
                     hedge_data = self.individual_hedges[ticker]
                     opt_results = hedge_data.get('optimization', [])
                     
-                    # Calculate average efficiency across CVaR targets
-                    # Focus on primary target (25% reduction) if available
+                    # Extract average efficiency and bleed metrics across CVaR targets
                     cvar_results = [r for r in opt_results if r.get('metric') == 'cvar']
-                    
                     if cvar_results:
-                        # Use primary target (25%) if available, otherwise average
+                        # Focus on primary target (25%) if available, otherwise find nearest row
                         primary_result = next(
-                            (r for r in cvar_results if abs(r.get('target_reduction', 0) - 0.25) < 0.01),
+                            (r for r in cvar_results if abs(r.get('target_reduction', 0) - 0.25) < 0.01), 
                             None
                         )
-                        
-                        if primary_result and 'efficiency' in primary_result:
-                            hedge_efficiency[ticker] = primary_result['efficiency']
+                        if primary_result:
+                            if 'efficiency' in primary_result:
+                                hedge_efficiency[ticker] = primary_result['efficiency']
+                            # Grab annualized bleed calculated during our previous parallel processing step
+                            if 'hedged_bleed' in primary_result:
+                                hedge_bleeds[ticker] = primary_result['hedged_bleed']
                         else:
-                            # Average efficiency across all CVaR targets
+                            # Average statistics across all computed CVaR rows as a fallback
                             efficiencies = [r.get('efficiency', 0) for r in cvar_results if 'efficiency' in r]
+                            bleeds = [r.get('hedged_bleed', 0) for r in cvar_results if 'hedged_bleed' in r]
+                            
                             if efficiencies:
                                 hedge_efficiency[ticker] = sum(efficiencies) / len(efficiencies)
-        
-        # Get tie-breaking method from config
+                            if bleeds:
+                                hedge_bleeds[ticker] = sum(bleeds) / len(bleeds)
+
+        # Get tie-breaking method from config (e.g. 'efficiency' or 'bleed')
         tie_break_method = self.config.get('optimization', {}).get('tie_break_method', 'efficiency')
-        
+
         # Optimize
         if method == 'greedy':
             weights = greedy_sequential_allocation(
@@ -709,6 +711,7 @@ class Backtester:
                 cvar_frequency=self.config['metrics'].get('cvar_frequency', 'monthly'),
                 tie_break_tolerance=self.config['optimization'].get('tie_break_tolerance', 0.001),
                 hedge_efficiency=hedge_efficiency,
+                hedge_bleeds=hedge_bleeds, # Forward asset bleed costs to allocator rules
                 tie_break_method=tie_break_method,
                 tolerance=self.config['optimization'].get('tolerance', 0.005)
             )
@@ -724,7 +727,7 @@ class Backtester:
             )
         else:
             raise ValueError(f"Unknown method: {method}")
-        
+
         # Calculate portfolio analytics
         analytics = portfolio_analytics(
             base_returns=base_returns,
@@ -734,22 +737,22 @@ class Backtester:
             rf_rate=self.mean_rf_rate,
             cvar_frequency=self.config['metrics'].get('cvar_frequency', 'monthly')
         )
-        
+
         # Calculate regime-conditional performance
         normal_periods = self.regime_labels == 0
         crisis_periods = self.regime_labels == 1
-        
+
         # Construct portfolio with rebalancing
         total_weight = sum(weights.values())
         
         # Build full weights dict including base asset
         full_weights = {base_asset: 1 - total_weight}
         full_weights.update(weights)
-        
+
         # Get rebalancing frequency and trading fee from config
         rebalance_freq = self.config.get('rebalancing', {}).get('frequency', 'quarterly')
         trading_fee_bps = self.config.get('rebalancing', {}).get('trading_fee_bps', 0.0)
-        
+
         # ============================================================================
         # PORTFOLIO DATE RANGE LOGIC (Critical for accuracy)
         # ============================================================================
