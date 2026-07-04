@@ -118,6 +118,7 @@ The report includes:
 - **CVaR (Expected Shortfall)**: Average loss during the worst 5% of days
 - **Maximum Drawdown**: Largest peak-to-trough decline
 - **Sharpe Ratio**: Return per unit of risk (adjusted for US Treasury rates)
+- **Hedge Bleed**: The annualized opportunity cost/drag of holding the asset during calm (non-crisis) market cycles relative to the cash risk-free rate.
 
 ![Sample Report](docs/sample_report.png)
 

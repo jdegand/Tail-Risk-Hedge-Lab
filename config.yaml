@@ -74,6 +74,9 @@ optimization:
   tie_break_tolerance: 0.001  # Risk difference threshold (0.1%) for tie-breaking
   tie_break_method: "efficiency"  # Options: 'efficiency', 'cagr', 'crisis_correlation'
   max_total_hedge_weight: 0.67  # Max combined hedge allocation (1 - base_min_weight_multi)
+  bleed_metric:
+    enabled: true
+    benchmark: "cash" # Options: "cash" (uses risk-free rate) or "base" (uses ACWI)
 
 hypothesis:
   alpha: 0.05

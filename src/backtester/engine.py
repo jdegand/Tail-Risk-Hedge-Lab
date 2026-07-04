@@ -40,22 +40,17 @@ from .rebalancing import (
     get_portfolio_data_window
 )
 
-
 # Module-level function for parallel processing (can't pickle instance methods)
 def _analyze_hedge_worker(args: Tuple) -> Tuple[str, Dict]:
     """
-    Worker function to analyze a single hedge asset.
-    Designed to be called in parallel.
-    
-    CRITICAL: Uses only the overlapping time window where BOTH base and hedge
-    assets have valid data. This ensures fair comparison between hedged and
-    unhedged portfolios on the exact same time period.
+    Worker function to analyze a single hedge asset. Designed to be called in parallel.
+    CRITICAL: Uses only the overlapping time window where BOTH base and hedge assets have valid data.
+    This ensures fair comparison between hedged and unhedged portfolios on the exact same time period.
     """
-    (ticker, base_returns, hedge_returns, regime_labels, 
-     targets, max_weight, weight_step, alpha, 
+    (ticker, base_returns, hedge_returns, regime_labels, targets, max_weight, weight_step, alpha, 
      n_bootstrap, hypothesis_alpha, target_reduction, rf_rate, cvar_frequency, tie_break_tolerance, 
      hedge_frequency, rebalance_frequency, trading_fee_bps) = args
-    
+
     # Detect if hedge data is monthly (sparse observations)
     # If hedge is monthly, resample base to monthly for fair comparison
     if hedge_frequency == 'monthly':
@@ -74,7 +69,6 @@ def _analyze_hedge_worker(args: Tuple) -> Tuple[str, Dict]:
             # For each hedge observation date, compound base returns for that month
             # CRITICAL: Only use base returns UP TO AND INCLUDING the hedge date
             monthly_data = []
-            
             for hedge_date in hedge_dates:
                 # Get the month period for this hedge observation
                 hedge_month = hedge_date.to_period('M')
@@ -96,12 +90,11 @@ def _analyze_hedge_worker(args: Tuple) -> Tuple[str, Dict]:
                     regime_monthly = regime_monthly.iloc[0] if len(regime_monthly) > 0 else 0
                     
                     monthly_data.append({
-                        'date': hedge_date,  # Use exact hedge observation date
+                        'date': hedge_date, # Use exact hedge observation date
                         'base': base_monthly,
                         'hedge': hedge_monthly,
                         'regime': regime_monthly
                     })
-            
             aligned = pd.DataFrame(monthly_data).set_index('date')
         else:
             aligned = pd.DataFrame(columns=['base', 'hedge', 'regime'])
@@ -112,10 +105,9 @@ def _analyze_hedge_worker(args: Tuple) -> Tuple[str, Dict]:
             'hedge': hedge_returns,
             'regime': regime_labels
         }).dropna()
-    
+
     # Adjust minimum data requirement based on frequency
-    min_periods = 12 if hedge_frequency == 'monthly' else 252  # 1 year of data
-    
+    min_periods = 12 if hedge_frequency == 'monthly' else 252 # 1 year of data
     if len(aligned) < min_periods:
         # Still report date range even with insufficient data
         data_info = {
@@ -126,28 +118,28 @@ def _analyze_hedge_worker(args: Tuple) -> Tuple[str, Dict]:
         if len(aligned) > 0:
             data_info['start_date'] = str(aligned.index[0].date())
             data_info['end_date'] = str(aligned.index[-1].date())
-        
+            
         return ticker, {
             'ticker': ticker,
             'correlations': {},
             'optimization': [],
             'hypothesis_tests': {},
             'optimal_weight': 0.0,
-            'base_metrics': {},  # Empty when insufficient data
+            'base_metrics': {}, # Empty when insufficient data
             'data_info': data_info
         }
-    
+
     aligned_base = aligned['base']
     aligned_hedge = aligned['hedge']
     aligned_regime = aligned['regime']
-    
+
     # Correlation analysis
     corr_results = correlation_breakdown(
         equity_ret=aligned_base,
         hedge_ret=aligned_hedge,
         regime_labels=aligned_regime
     )
-    
+
     # Optimization for multiple targets
     opt_results = optimize_for_multiple_targets(
         base_returns=aligned_base,
@@ -160,25 +152,35 @@ def _analyze_hedge_worker(args: Tuple) -> Tuple[str, Dict]:
         cvar_frequency=cvar_frequency,
         tie_break_tolerance=tie_break_tolerance
     )
-    
+
     # Determine periods_per_year based on data frequency
     periods_per_year = 12 if hedge_frequency == 'monthly' else 252
-    
-    # Compute base (unhedged) metrics once for comparison
-    # rf_rate is already annualized from FRED (e.g., 0.04 for 4% annual)
-    # sharpe_ratio() will divide by periods_per_year internally
+
+    # Map risk free rate series to the aligned index timeline
+    # Convert annualized FRED data down to period-specific frequency rates for tracking day-by-day/month-by-month cash yield
+    aligned_rf_series = rf_rate.reindex(aligned_base.index, method='ffill') / periods_per_year
     aligned_rf_annualized = rf_rate.reindex(aligned_base.index, method='ffill').mean()
-    base_metrics = compute_all_metrics(aligned_base, rf_rate=aligned_rf_annualized, 
-                                       cvar_frequency=cvar_frequency,
-                                       periods_per_year=periods_per_year)
-    
+
+    # Create boolean indicator for the crisis regime calculation block (assuming crisis is coded as regime label 1)
+    is_crisis_series = (aligned_regime == 1)
+
+    # Compute base (unhedged) metrics once for comparison
+    base_metrics = compute_all_metrics(
+        aligned_base, 
+        rf_rate=aligned_rf_annualized, 
+        cvar_frequency=cvar_frequency, 
+        periods_per_year=periods_per_year,
+        is_crisis=is_crisis_series,
+        rf_series=aligned_rf_series
+    )
+
     # Create DataFrame for rebalancing simulations
     returns_df = pd.DataFrame({
         'base': aligned_base,
         'hedge': aligned_hedge
     })
-    
-    # Enrich each optimization result with CAGR and Sharpe for that specific weight
+
+    # Enrich each optimization result with CAGR, Sharpe, and Hedge Bleed for that specific weight
     enriched_opt_results = []
     for _, row in opt_results.iterrows():
         opt_dict = row.to_dict()
@@ -190,7 +192,6 @@ def _analyze_hedge_worker(args: Tuple) -> Tuple[str, Dict]:
                 'base': 1 - weight,
                 'hedge': weight
             }
-            
             rebalanced_portfolio = simulate_rebalanced_portfolio(
                 returns=returns_df,
                 weights=target_weights,
@@ -198,34 +199,39 @@ def _analyze_hedge_worker(args: Tuple) -> Tuple[str, Dict]:
                 initial_value=1.0,
                 trading_fee_bps=trading_fee_bps
             )
-            
             hedged_returns = rebalanced_portfolio['portfolio_return']
-            hedged_row_metrics = compute_all_metrics(hedged_returns, rf_rate=aligned_rf_annualized, 
-                                                     cvar_frequency=cvar_frequency,
-                                                     periods_per_year=periods_per_year)
             
-            # Add CAGR and Sharpe to this optimization row
+            # Compute comprehensive statistics for the rebalanced portfolio asset mix
+            hedged_row_metrics = compute_all_metrics(
+                hedged_returns, 
+                rf_rate=aligned_rf_annualized, 
+                cvar_frequency=cvar_frequency, 
+                periods_per_year=periods_per_year,
+                is_crisis=is_crisis_series,
+                rf_series=aligned_rf_series
+            )
+            
+            # Add metrics to this optimization row matrix tracking
             opt_dict['base_cagr'] = base_metrics.get('cagr', 0)
             opt_dict['hedged_cagr'] = hedged_row_metrics.get('cagr', 0)
             opt_dict['base_sharpe'] = base_metrics.get('sharpe', 0)
             opt_dict['hedged_sharpe'] = hedged_row_metrics.get('sharpe', 0)
+            opt_dict['hedged_bleed'] = hedged_row_metrics.get('hedge_bleed', 0) # Tracked here
         else:
             opt_dict['base_cagr'] = base_metrics.get('cagr', 0)
             opt_dict['hedged_cagr'] = base_metrics.get('cagr', 0)
             opt_dict['base_sharpe'] = base_metrics.get('sharpe', 0)
             opt_dict['hedged_sharpe'] = base_metrics.get('sharpe', 0)
-        
+            opt_dict['hedged_bleed'] = base_metrics.get('hedge_bleed', 0) # 0 bleed if 0 weight
+            
         enriched_opt_results.append(opt_dict)
-    
+
     # Hypothesis tests for primary target
     primary_target = opt_results[
-        (opt_results['metric'] == 'cvar') & 
-        (opt_results['target_reduction'] == target_reduction)
+        (opt_results['metric'] == 'cvar') & (opt_results['target_reduction'] == target_reduction)
     ]
-    
     if len(primary_target) > 0:
         optimal_weight = primary_target.iloc[0]['optimal_weight']
-        
         hypothesis_results = comprehensive_hypothesis_tests(
             base_returns=aligned_base,
             hedge_returns=aligned_hedge,
@@ -238,9 +244,8 @@ def _analyze_hedge_worker(args: Tuple) -> Tuple[str, Dict]:
     else:
         optimal_weight = 0.0
         hypothesis_results = {}
-    
+
     # Add data info for reporting
-    # This reflects the ACTUAL analysis period (intersection of base and hedge data)
     data_info = {
         'periods': len(aligned),
         'frequency': hedge_frequency,
@@ -250,17 +255,16 @@ def _analyze_hedge_worker(args: Tuple) -> Tuple[str, Dict]:
         'rebalance_frequency': rebalance_frequency,
         'note': f'Analysis uses overlapping {hedge_frequency} periods where both base and hedge have data'
     }
-    
+
     return ticker, {
         'ticker': ticker,
         'correlations': corr_results,
-        'optimization': enriched_opt_results,  # Now includes CAGR/Sharpe per row
+        'optimization': enriched_opt_results,  # Now includes CAGR/Sharpe/Bleed per row
         'hypothesis_tests': hypothesis_results,
         'optimal_weight': optimal_weight,
         'base_metrics': base_metrics,  # Unhedged baseline metrics for reference
         'data_info': data_info
     }
-
 
 class Backtester:
     """
@@ -436,31 +440,25 @@ class Backtester:
         return self.regime_labels
     
     def analyze_single_hedge(
-        self,
-        hedge_ticker: str,
-        target_reduction: float = 0.25
+        self, hedge_ticker: str, target_reduction: float = 0.25
     ) -> Dict:
         """
         Analyze single hedge asset effectiveness.
-        
         Args:
             hedge_ticker: Ticker symbol for hedge asset
             target_reduction: Target risk reduction (e.g., 0.25 for 25%)
-            
         Returns:
             Dictionary with analysis results
         """
         base_asset = self.config['assets']['base']
         base_returns = self.returns[base_asset]
         hedge_returns = self.returns[hedge_ticker]
-        
+
         # Correlation analysis
         corr_results = correlation_breakdown(
-            equity_ret=base_returns,
-            hedge_ret=hedge_returns,
-            regime_labels=self.regime_labels
+            equity_ret=base_returns, hedge_ret=hedge_returns, regime_labels=self.regime_labels
         )
-        
+
         # Optimization for multiple targets
         opt_results = optimize_for_multiple_targets(
             base_returns=base_returns,
@@ -472,16 +470,13 @@ class Backtester:
             alpha=self.config['metrics']['cvar_confidence'],
             tie_break_tolerance=self.config['optimization'].get('tie_break_tolerance', 0.001)
         )
-        
+
         # Hypothesis tests for primary target
         primary_target = opt_results[
-            (opt_results['metric'] == 'cvar') & 
-            (opt_results['target_reduction'] == target_reduction)
+            (opt_results['metric'] == 'cvar') & (opt_results['target_reduction'] == target_reduction)
         ]
-        
         if len(primary_target) > 0:
             optimal_weight = primary_target.iloc[0]['optimal_weight']
-            
             hypothesis_results = comprehensive_hypothesis_tests(
                 base_returns=base_returns,
                 hedge_returns=hedge_returns,
@@ -493,15 +488,32 @@ class Backtester:
         else:
             optimal_weight = 0.0
             hypothesis_results = {}
-        
+
         # Compute performance metrics
         if optimal_weight > 0:
             hedged_returns = (1 - optimal_weight) * base_returns + optimal_weight * hedge_returns
-            # Use mean risk-free rate for single hedge analysis
-            hedged_metrics = compute_all_metrics(hedged_returns, rf_rate=self.mean_rf_rate)
+            
+            # --- UPDATED LOGIC HERE ---
+            # Identify the frequency of data to pass periods_per_year
+            hedge_freq = self.downloader.asset_frequencies.get(hedge_ticker, 'daily')
+            periods_per_year = 12 if hedge_freq == 'monthly' else 252
+            
+            # Prepare crisis boolean mask and the period-scaled dynamic risk-free rate
+            is_crisis_series = (self.regime_labels == 1)
+            aligned_rf_series = self.risk_free_rate / periods_per_year
+            
+            # Pass the new regime-aware properties downstream
+            hedged_metrics = compute_all_metrics(
+                hedged_returns, 
+                rf_rate=self.mean_rf_rate,
+                cvar_frequency=self.config['metrics'].get('cvar_frequency', 'monthly'),
+                periods_per_year=periods_per_year,
+                is_crisis=is_crisis_series,
+                rf_series=aligned_rf_series
+            )
         else:
             hedged_metrics = {}
-        
+
         return {
             'ticker': hedge_ticker,
             'correlations': corr_results,
@@ -858,28 +870,54 @@ class Backtester:
         else:
             crisis_base_ret = np.nan
             crisis_portfolio_ret = np.nan
-        
+
         if normal_periods.sum() > 0:
             normal_base_ret = base_returns[normal_periods].mean() * 252
             normal_portfolio_ret = portfolio_returns[normal_periods].mean() * 252
         else:
             normal_base_ret = np.nan
             normal_portfolio_ret = np.nan
-        
+
         analytics['crisis_base_return'] = crisis_base_ret
         analytics['crisis_portfolio_return'] = crisis_portfolio_ret
         analytics['normal_base_return'] = normal_base_ret
         analytics['normal_portfolio_return'] = normal_portfolio_ret
-        
-        print(f"Total hedge weight: {total_weight:.1%}")
-        print(f"CVaR reduction: {analytics['cvar_reduction_pct']:.1f}%")
-        print(f"MDD reduction: {analytics['mdd_reduction_pct']:.1f}%")
-        
-        for ticker, w in weights.items():
-            if w > 0:
-                print(f"  {ticker}: {w:.1%}")
-        
-        return analytics
+
+        # --- ADDED HEDGE BLEED CALCULATION FOR PORTFOLIO MIX ---
+        # Slice the risk-free rate series to perfectly align with the simulated portfolio's date window
+        if hasattr(self, 'risk_free_rate') and self.risk_free_rate is not None:
+            portfolio_rf_series = self.risk_free_rate.loc[portfolio_returns.index]
+            # Align your normal market mask to the portfolio timeline slice
+            portfolio_normal_mask = normal_periods.loc[portfolio_returns.index]
+            
+            # Isolate returns and risk-free periods when the market was calm
+            normal_rf = portfolio_rf_series[portfolio_normal_mask] / 252 # daily frequency yield scale
+            normal_port = portfolio_returns[portfolio_normal_mask]
+            
+            if not normal_port.empty:
+                # Underperformance drag vs holding the cash yield alternative during calm markets
+                daily_bleed = normal_rf - normal_port
+                portfolio_bleed = max(0.0, float(daily_bleed.mean() * 252))
+            else:
+                portfolio_bleed = 0.0
+            else:
+                # Fallback if risk free vector isn't initialized on the self instance state
+                portfolio_bleed = 0.0
+
+            analytics['portfolio_bleed'] = portfolio_bleed
+            # --------------------------------------------------------
+
+            print(f"Total hedge weight: {total_weight:.1%}")
+            print(f"CVaR reduction: {analytics['cvar_reduction_pct']:.1f}%")
+            print(f"MDD reduction: {analytics['mdd_reduction_pct']:.1f}%")
+            print(f"Annualized Bleed: {portfolio_bleed:.2%}") # Added console confirmation tracking
+            
+            for ticker, w in weights.items():
+                if w > 0:
+                    print(f"   {ticker}: {w:.1%}")
+
+            return analytics
+
     
     def run_full_backtest(self) -> Dict:
         """

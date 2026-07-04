@@ -710,42 +710,107 @@ def recovery_time(prices: pd.Series) -> pd.Series:
     
     return days_since_peak
 
-
-def compute_all_metrics(returns: pd.Series, prices: Optional[pd.Series] = None,
-                        rf_rate: float = 0.0, cvar_frequency: str = 'monthly',
-                        periods_per_year: int = 252) -> dict:
+def calculate_hedge_bleed(returns_df: pd.DataFrame, is_crisis_series: pd.Series, rf_series: pd.Series, benchmark_returns: pd.Series = None, target_type: str = "cash") -> pd.Series:
     """
-    Compute all tail-risk and performance metrics.
+    Calculates the annualized bleed of hedge assets during non-crisis periods.
     
+    Bleed is defined as the underperformance relative to a baseline (Cash or Equity Benchmark)
+    when the market is operating normally. Higher bleed means a costlier hedge.
+    """
+    # Filter for non-crisis periods only
+    normal_idx = is_crisis_series[~is_crisis_series].index
+    
+    normal_returns = returns_df.loc[normal_idx]
+    normal_rf = rf_series.loc[normal_idx]
+    
+    # Calculate daily excess performance relative to target
+    if target_type == "cash":
+        # Underperformance vs risk-free cash yield
+        daily_bleed = normal_rf.values[:, None] - normal_returns.values
+    elif target_type == "base" and benchmark_returns is not None:
+        # Underperformance vs baseline equity index (e.g., ACWI)
+        normal_bench = benchmark_returns.loc[normal_idx]
+        daily_bleed = normal_bench.values[:, None] - normal_returns.values
+    else:
+        raise ValueError("Invalid target_type. Choose 'cash' or 'base'.")
+        
+    # Convert back to DataFrame for compounding/annualization
+    daily_bleed_df = pd.DataFrame(daily_bleed, index=normal_idx, columns=returns_df.columns)
+    
+    # Annualize assuming 252 trading days
+    # (Using mean daily underperformance scaled to annual scale, or compounded drag)
+    mean_daily_bleed = daily_bleed_df.mean()
+    annualized_bleed = mean_daily_bleed * 252
+    
+    # Floor at 0.0 so assets that actually outperform during calm periods show 0 bleed
+    return annualized_bleed.clip(lower=0.0)
+
+def compute_all_metrics(
+    returns: pd.Series, 
+    prices: Optional[pd.Series] = None, 
+    rf_rate: float = 0.0, 
+    cvar_frequency: str = 'monthly', 
+    periods_per_year: int = 252,
+    is_crisis: Optional[pd.Series] = None,  # Added to isolate normal market periods
+    rf_series: Optional[pd.Series] = None   # Added for accurate dynamic cash yield comparison
+) -> dict:
+    """
+    Compute all tail-risk, performance, and regime-aware hedge bleed metrics.
+
     Args:
         returns: Series of returns
         prices: Optional series of prices
-        rf_rate: Risk-free rate (annualized)
+        rf_rate: Risk-free rate (annualized constant fallback)
         cvar_frequency: Frequency for CVaR calculation ('daily', 'weekly', 'monthly')
-        periods_per_year: Number of periods per year for annualization
-                          (252=daily, 52=weekly, 12=monthly)
+        periods_per_year: Number of periods per year for annualization (252=daily, 52=weekly, 12=monthly)
+        is_crisis: Optional boolean Series matching returns index (True during market crisis)
+        rf_series: Optional Series matching returns index containing the period-by-period risk-free rate
         
     Returns:
-        Dictionary of all metrics
+        Dictionary of all metrics including 'hedge_bleed'
     """
     ret_array = returns.values
-    
     metrics = {
         'cagr': cagr(ret_array, periods_per_year=periods_per_year),
         'volatility': annualized_volatility(ret_array, periods_per_year=periods_per_year),
         'sharpe': sharpe_ratio(ret_array, rf_rate, periods_per_year=periods_per_year),
         'sortino': sortino_ratio(ret_array),
         'var_95': var(ret_array, 0.95),
-        'cvar_95': cvar(returns, 0.95, frequency=cvar_frequency),  # Pass Series for resampling
+        'cvar_95': cvar(returns, 0.95, frequency=cvar_frequency), 
         'var_99': var(ret_array, 0.99),
-        'cvar_99': cvar(returns, 0.99, frequency=cvar_frequency),  # Pass Series for resampling
+        'cvar_99': cvar(returns, 0.99, frequency=cvar_frequency), 
         'downside_dev': downside_deviation(ret_array),
         'omega': omega_ratio(ret_array),
         'tail_ratio': tail_ratio(ret_array),
         'skewness': pd.Series(ret_array).skew(),
         'kurtosis': pd.Series(ret_array).kurtosis(),
     }
-    
+
+    # --- CALCULATE HEDGE BLEED ---
+    if is_crisis is not None:
+        # Align crisis data to the returns index timeline
+        is_crisis_aligned = is_crisis.reindex(returns.index).fillna(False).astype(bool)
+        normal_market_returns = returns[~is_crisis_aligned]
+        
+        if not normal_market_returns.empty:
+            # Match the risk-free rate timeline, fallback to the constant rate converted to period scale
+            if rf_series is not None:
+                rf_period = rf_series.reindex(normal_market_returns.index).fillna(0.0)
+            else:
+                # Approximate daily/weekly/monthly constant risk free rate slice
+                rf_period = rf_rate / periods_per_year
+                
+            # Bleed is the underperformance relative to the safe cash rate during normal times
+            period_bleed = rf_period - normal_market_returns
+            
+            # Annualize the mean drag, clip at 0 so positive outperformance yields 0.0 bleed
+            metrics['hedge_bleed'] = max(0.0, float(period_bleed.mean() * periods_per_year))
+        else:
+            metrics['hedge_bleed'] = 0.0
+    else:
+        # If no regime indicator is passed, default to global underperformance vs cash
+        metrics['hedge_bleed'] = np.nan
+
     # Metrics requiring prices
     if prices is not None:
         mdd, peak, trough = max_drawdown(prices)
@@ -760,5 +825,5 @@ def compute_all_metrics(returns: pd.Series, prices: Optional[pd.Series] = None,
         metrics['mdd_trough_date'] = None
         metrics['calmar'] = calmar_ratio(ret_array, None)
         metrics['ulcer_index'] = np.nan
-    
+
     return metrics
